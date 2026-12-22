@@ -51,23 +51,27 @@ with Image.new('RGB', (550, 80), (255, 255, 255)) as image:
 ```
 
 #### Result
-![Example result](.github/readme/image.png)
+![Example result](https://raw.githubusercontent.com/jay3332/pilmoji/2.0/.github/readme/image.png)
 
 ## Switching emoji sources
 As seen from the example, Pilmoji defaults to the `Twemoji` emoji source. 
 
-If you prefer emojis from a different source, for example Microsoft, simply
+If you prefer emojis from a different source, for example Google, simply
 set the `source` kwarg in the constructor to a source found in the 
 `pilmoji.source` module:
 
 ```py 
-from pilmoji.source import MicrosoftEmojiSource
+from pilmoji.source import GoogleEmojiSource
 
-with Pilmoji(image, source=MicrosoftEmojiSource) as pilmoji:
+with Pilmoji(image, source=GoogleEmojiSource) as pilmoji:
     ...
 ```
 
-![results](.github/readme/image2.png)
+![results](https://raw.githubusercontent.com/jay3332/pilmoji/2.0/.github/readme/image2.png)
+
+The built-in sources fetch emojis from [emojicdn](https://emojicdn.elk.sh/), which currently only provides 
+`TwitterEmojiSource` (`Twemoji`), `AppleEmojiSource`, `GoogleEmojiSource`, and `FacebookEmojiSource`. 
+The other sources will emit a warning, and their emojis will not be rendered.
 
 It is also possible to create your own emoji sources via subclass.
 

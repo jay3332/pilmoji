@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import math
 
-import PIL
 from PIL import Image, ImageDraw, ImageFont
 
-from typing import Dict, Optional, SupportsInt, TYPE_CHECKING, Tuple, Type, TypeVar, Union
+from typing import Dict, List, Optional, SupportsInt, TYPE_CHECKING, Tuple, Type, TypeVar, Union
 
-from .helpers import NodeType, getsize, to_nodes
+from .helpers import Node, NodeType, get_font_size, getsize, is_rtl, to_nodes
 from .source import BaseSource, HTTPBasedSource, Twemoji, _has_requests
 
 if TYPE_CHECKING:
@@ -175,6 +174,21 @@ class Pilmoji:
             stream.seek(0)
             return stream
 
+    def _get_emoji_image(self, node: Node, width: int) -> Optional[Image.Image]:
+        """Returns the resized image for an emoji node, or `None` if the node should be drawn as text."""
+        stream = None
+        if node.type is NodeType.emoji:
+            stream = self._get_emoji(node.content)
+        elif node.type is NodeType.discord_emoji and self._render_discord_emoji:
+            stream = self._get_discord_emoji(node.content)
+
+        if not stream:
+            return None
+
+        asset = Image.open(stream).convert('RGBA')
+        size = width, math.ceil(asset.height / asset.width * width)
+        return asset.resize(size, Image.Resampling.LANCZOS)
+
     # this function was removed from pillow somewhere around 11.2
     # this is the same functin that pillow used
     # https://github.com/python-pillow/Pillow/blob/main/LICENSE
@@ -252,6 +266,10 @@ class Pilmoji:
         .. note::
             Not all parameters are listed here.
 
+        .. note::
+            Vertical text (the `ttb` direction, or fonts rotated by 90 or 270 degrees)
+            is not supported if the text contains emojis.
+
         Parameters
         ----------
         xy: Tuple[int, int]
@@ -282,195 +300,129 @@ class Pilmoji:
 
         if font is None:
             font = ImageFont.load_default()
-        
-        # first we need to test the anchor
-        # because we want to make the exact same positions transformations than the "ImageDraw"."text" function in PIL
-        # https://github.com/python-pillow/Pillow/blob/66c244af3233b1cc6cc2c424e9714420aca109ad/src/PIL/ImageDraw.py#L449
 
-        # also we are note using the "ImageDraw"."multiline_text" since when we are cuting the text in nodes
-        # a lot of code could be simplify this way
-        # https://github.com/python-pillow/Pillow/blob/66c244af3233b1cc6cc2c424e9714420aca109ad/src/PIL/ImageDraw.py#L567
+        if align not in ('left', 'center', 'right'):
+            raise ValueError('align must be "left", "center" or "right"')
+
+        # Resolve every line into runs of plain text and emoji images. Emojis which could not
+        # be retrieved are merged into the surrounding text, so that they are drawn by the font.
+        emoji_width = round(emoji_scale_factor * get_font_size(font))
+        lines: List[List[Union[str, Image.Image]]] = []
+
+        for nodes in to_nodes(text):
+            line = []
+            for node in nodes:
+                item = self._get_emoji_image(node, emoji_width) or node.content
+                if isinstance(item, str) and line and isinstance(line[-1], str):
+                    line[-1] += item
+                else:
+                    line.append(item)
+            lines.append(line)
+
+        def draw_text(position: Tuple[float, float], content: str, anchor: Optional[str], direction: Optional[str]):
+            self.draw.text(
+                position, content, fill, font, anchor, spacing, align, direction, features,
+                language, stroke_width, stroke_fill, embedded_color, *args, **kwargs
+            )
+
+        # Without any emojis there is nothing to lay out, so leave everything to Pillow
+        if all(isinstance(item, str) for line in lines for item in line):
+            draw_text(xy, '\n'.join(''.join(line) for line in lines), anchor, direction)
+            return
+
+        if direction == 'ttb':
+            raise ValueError('ttb direction is unsupported for text containing emojis')
 
         if anchor is None:
-            anchor = "la"
+            anchor = 'la'
         elif len(anchor) != 2:
-            msg = "anchor must be a 2 character string"
-            raise ValueError(msg)
-        elif anchor[1] in "tb" and "\n" in text:
-            msg = "anchor not supported for multiline text"
-            raise ValueError(msg)
+            raise ValueError('anchor must be a 2 character string')
+        elif anchor[0] not in 'lmr' or anchor[1] not in 'atmsbd':
+            raise ValueError('bad anchor specified')
+        elif anchor[1] in 'tb' and len(lines) > 1:
+            raise ValueError('anchor not supported for multiline text')
 
-        # need to be checked here because we are not using the real "ImageDraw"."multiline_text"
-        if direction == "ttb" and "\n" in text:
-            msg = "ttb direction is unsupported for multiline text"
-            raise ValueError(msg)
-        
-        def getink(fill):
-            ink, fill = self.draw._getink(fill)
-            if ink is None:
-                return fill
-            return ink
+        orientation = getattr(font, 'orientation', None)
+        if orientation in (Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_270):
+            raise ValueError('fonts rotated by 90 or 270 degrees are unsupported for text containing emojis')
 
         x, y = xy
-        original_x = x
-        nodes = to_nodes(text)
-        # get the distance between lines ( will be add to y between each line )
-        line_spacing = self._multiline_spacing(font, spacing, stroke_width)
+        horizontal, vertical = anchor
 
-        # I change a part of the logic of text writing because it couldn't work "the same as PIL" if I didn't
-        nodes_line_to_print = []
-        widths = []
-        max_width = 0
-        streams = {}
-        mode = self.draw.fontmode
-        if stroke_width == 0 and embedded_color:
-            mode = "RGBA"
-        ink = getink(fill)
-        # we get the size taken by a " " to be drawn with the given options
-        space_text_lenght = self.draw.textlength(" ", font, direction=direction, features=features, language=language, embedded_color=embedded_color)
+        if len(lines) > 1:
+            line_spacing = self._multiline_spacing(font, spacing, stroke_width)
+            if vertical == 'm':
+                y -= (len(lines) - 1) * line_spacing / 2
+            elif vertical == 'd':
+                y -= (len(lines) - 1) * line_spacing
+        else:
+            line_spacing = 0
 
-        for node_id, line in enumerate(nodes):
-            text_line = ""
-            streams[node_id] = {}
-            for line_id, node in enumerate(line):
-                content = node.content
-                stream = None
-                if node.type is NodeType.emoji:
-                    stream = self._get_emoji(content)
+        # Emojis are aligned with the top of capital letters. This is a property of the font rather than
+        # of the text in the line, so emojis remain at the same height regardless of what surrounds them.
+        cap_offset = 0
+        if isinstance(font, ImageFont.FreeTypeFont):
+            if vertical in 'tb':
+                # These are relative to the drawn text as opposed to the font,
+                # so convert them to a baseline that is shared by the entire line
+                content = ''.join(item for item in lines[0] if isinstance(item, str))
+                if not content.strip():
+                    content = 'A'
+                y += font.getbbox(content, anchor='l' + vertical)[1] - font.getbbox(content, anchor='ls')[1]
+                vertical = 's'
 
-                elif self._render_discord_emoji and node.type is NodeType.discord_emoji:
-                    stream = self._get_discord_emoji(content)
-                
-                if stream:
-                    streams[node_id][line_id] = stream
+            cap_offset = font.getbbox('A', anchor='l' + vertical)[1]
 
-                if node.type is NodeType.text or not stream:
-                    # each text in the same line are concatenate
-                    text_line += node.content
-                    continue
-
-                with Image.open(stream).convert('RGBA') as asset:
-                    width = round(emoji_scale_factor * font.size)
-                    ox, oy = emoji_position_offset
-                    size = round(width + ox + (node_spacing * 2))
-                    # for every emoji we calculate the space needed to display it in the current text
-                    space_to_had = round(size / space_text_lenght)
-                    # we had the equivalent space as " " caracter in the line text
-                    text_line += "".join(" " for x in range(space_to_had))
-
-            #saving each line with the place to display emoji at the right place
-            nodes_line_to_print.append(text_line)
-            line_width = self.draw.textlength(
-                text_line, font, direction=direction, features=features, language=language
+        widths = [
+            node_spacing * (len(line) - 1) + sum(
+                self.draw.textlength(
+                    item, font, direction=direction, features=features, language=language, embedded_color=embedded_color
+                ) if isinstance(item, str) else item.width
+                for item in line
             )
-            widths.append(line_width)
-            max_width = max(max_width, line_width)
+            if line else 0
+            for line in lines
+        ]
+        max_width = max(widths)
+        ox, oy = emoji_position_offset
 
-        # taking into acount the anchor to place the text in the right place
-        if anchor[1] == "m":
-            y -= (len(nodes) - 1) * line_spacing / 2.0
-        elif anchor[1] == "d":
-            y -= (len(nodes) - 1) * line_spacing
+        for line, width in zip(lines, widths):
+            line_x = x
+            if horizontal == 'm':
+                line_x -= max_width / 2
+            elif horizontal == 'r':
+                line_x -= max_width
 
-        for node_id, line in enumerate(nodes):
-            # restore the original x wanted for each line
-            x = original_x
-            # some transformations should not be applied to y
-            line_y = y
-            width_difference = max_width - widths[node_id]
+            if align == 'center':
+                line_x += (max_width - width) / 2
+            elif align == 'right':
+                line_x += max_width - width
 
-            # first align left by anchor
-            if anchor[0] == "m":
-                x -= width_difference / 2.0
-            elif anchor[0] == "r":
-                x -= width_difference
+            line_direction = direction
+            if is_rtl(line, font, direction):
+                line_direction = 'rtl'
+                line = line[::-1]
 
-            # then align by align parameter
-            if align == "left":
-                pass
-            elif align == "center":
-                x += width_difference / 2.0
-            elif align == "right":
-                x += width_difference
-            else:
-                msg = 'align must be "left", "center" or "right"'
-                raise ValueError(msg)
-            
-            # if this line hase text to display then we draw it all at once ( one time only per line )
-            if len(nodes_line_to_print[node_id]) > 0:
-                self.draw.text(
-                    (x, line_y),
-                    nodes_line_to_print[node_id],
-                    fill=fill,
-                    font=font,
-                    anchor=anchor,
-                    spacing=spacing,
-                    align=align,
-                    direction=direction,
-                    features=features,
-                    language=language,
-                    stroke_width=stroke_width,
-                    stroke_fill=stroke_fill,
-                    embedded_color=embedded_color,
-                    *args,
-                    **kwargs
-                )
-            
-            coord = []
-            start = []
-            for i in range(2):
-                coord.append(int((x, y)[i]))
-                start.append(math.modf((x, y)[i])[0])
+            if orientation in (Image.Transpose.ROTATE_180, Image.Transpose.FLIP_LEFT_RIGHT):
+                line = line[::-1]
 
-            # respecting the way parameters are used in PIL to find the good x and y
-            if ink is not None:
-                stroke_ink = None
-                if stroke_width:
-                    stroke_ink = getink(stroke_fill) if stroke_fill is not None else ink
-
-                if stroke_ink is not None:
-                    ink = stroke_ink
-                try:
-                    _, offset = font.getmask2(
-                        nodes_line_to_print[node_id],
-                        mode,
-                        direction=direction,
-                        features=features,
-                        language=language,
-                        anchor=anchor,
-                        ink=ink,
-                        start=start,
-                        *args,
-                        **kwargs,
+            emojis = []
+            for item in line:
+                if isinstance(item, str):
+                    draw_text((line_x, y), item, 'l' + vertical, line_direction)
+                    line_x += node_spacing + self.draw.textlength(
+                        item, font, direction=direction, features=features, language=language, embedded_color=embedded_color
                     )
-                    coord = coord[0] + offset[0], coord[1] + offset[1]
-                except AttributeError:
-                    pass
-                x, line_y = coord
-            
-            for line_id, node in enumerate(line):
-                content = node.content
+                else:
+                    emojis.append((item, line_x))
+                    line_x += node_spacing + item.width
 
-                # if node is text then we decale our x 
-                # but since the text line as already be drawn we do not need to draw text here anymore
-                if node.type is NodeType.text or line_id not in streams[node_id]:
-                    if tuple(int(part) for part in PIL.__version__.split(".")) >= (9, 2, 0):
-                        width = int(font.getlength(content, direction=direction, features=features, language=language))
-                    else:
-                        width, _ = font.getsize(content)
-                    x += node_spacing + width
-                    continue
+            # Emojis go on top of the text, otherwise they could be covered by its stroke
+            for asset, emoji_x in emojis:
+                if orientation is not None:
+                    asset = asset.transpose(orientation)
+                self.image.paste(asset, (round(emoji_x + ox), round(y + cap_offset + oy)), asset)
 
-                if line_id in streams[node_id]:
-                    with Image.open(streams[node_id][line_id]).convert('RGBA') as asset:
-                        width = round(emoji_scale_factor * font.size)
-                        size = width, round(math.ceil(asset.height / asset.width * width))
-                        asset = asset.resize(size, Image.Resampling.LANCZOS)
-                        ox, oy = emoji_position_offset
-                        
-                        self.image.paste(asset, (round(x + ox), round(line_y + oy)), asset)
-
-                x += node_spacing + width
             y += line_spacing
 
     def __enter__(self: P) -> P:

@@ -1,3 +1,5 @@
+import warnings
+
 from abc import ABC, abstractmethod
 from io import BytesIO
 
@@ -5,7 +7,7 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from urllib.parse import quote_plus
 
-from typing import Any, ClassVar, Dict, Optional
+from typing import Any, ClassVar, Dict, FrozenSet, Optional
 
 try:
     import requests
@@ -114,8 +116,8 @@ class HTTPBasedSource(BaseSource):
         """
         if _has_requests:
             with self._requests_session.get(url, **self.REQUEST_KWARGS) as response:
-                if response.ok:
-                    return response.content
+                response.raise_for_status()
+                return response.content
         else:
             req = Request(url, **self.REQUEST_KWARGS)
             with urlopen(req) as response:
@@ -150,10 +152,31 @@ class DiscordEmojiSourceMixin(HTTPBasedSource):
 
 
 class EmojiCDNSource(DiscordEmojiSourceMixin):
-    """A base source that fetches emojis from https://emojicdn.elk.sh/."""
+    """A base source that fetches emojis from https://emojicdn.elk.sh/.
+
+    .. note::
+        This service only provides the `apple`, `facebook`, `google` and `twitter` styles nowadays.
+        Sources using any other style only work if `BASE_EMOJI_CDN_URL` is changed to a service that has it.
+    """
 
     BASE_EMOJI_CDN_URL: ClassVar[str] = 'https://emojicdn.elk.sh/'
     STYLE: ClassVar[str] = None
+
+    _ELK_STYLES: ClassVar[FrozenSet[str]] = frozenset({'apple', 'facebook', 'google', 'twitter'})
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        if (
+            self.STYLE is not None
+            and self.STYLE not in self._ELK_STYLES
+            and self.BASE_EMOJI_CDN_URL == EmojiCDNSource.BASE_EMOJI_CDN_URL
+        ):
+            warnings.warn(
+                f'{self.BASE_EMOJI_CDN_URL} no longer provides the {self.STYLE!r} style, so emojis will not be rendered. '
+                f'Available styles are: {", ".join(sorted(self._ELK_STYLES))}.',
+                stacklevel=3,
+            )
 
     def get_emoji(self, emoji: str, /) -> Optional[BytesIO]:
         if self.STYLE is None:

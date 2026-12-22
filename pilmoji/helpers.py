@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from enum import Enum
 
 import emoji
 
-import PIL
 from PIL import ImageFont
 
-from typing import Dict, Final, List, NamedTuple, TYPE_CHECKING, Tuple
+from typing import Any, Dict, Final, List, NamedTuple, Optional, TYPE_CHECKING, Tuple
 
 if TYPE_CHECKING:
     from .core import FontT
@@ -22,10 +22,29 @@ language_pack: Dict[str, str] = {
     for emj, data in emoji.EMOJI_DATA.items()
     if 'en' in data and data['status'] <= emoji.STATUS['fully_qualified']
 }
-_UNICODE_EMOJI_REGEX = '|'.join(map(re.escape, sorted(language_pack.values(), key=len, reverse=True)))
+
+
+def _is_emoji(emj: str, status: int, /) -> bool:
+    if status <= emoji.STATUS['fully_qualified']:
+        return True
+
+    # Emojis without their variation selector (U+FE0F) are ambiguous. Symbols that commonly appear in
+    # regular text and are usually supported by fonts, such as © or ↔, are left as text. Everything else
+    # (sequences and pictographs such as 🏙) can only sensibly be displayed as an emoji.
+    return len(emj) > 1 or ord(emj) >= 0x1F000
+
+
+_UNICODE_EMOJI_REGEX = '|'.join(map(re.escape, sorted(
+    (emj for emj, data in emoji.EMOJI_DATA.items() if _is_emoji(emj, data['status'])),
+    key=len,
+    reverse=True,
+)))
 _DISCORD_EMOJI_REGEX = '<a?:[a-zA-Z0-9_]{1,32}:[0-9]{17,22}>'
 
-EMOJI_REGEX: Final[re.Pattern[str]] = re.compile(f'({_UNICODE_EMOJI_REGEX}|{_DISCORD_EMOJI_REGEX})')
+EMOJI_REGEX: Final[re.Pattern[str]] = re.compile(
+    # U+FE0E explicitly requests text presentation
+    f'((?:{_UNICODE_EMOJI_REGEX})(?!\ufe0e)|{_DISCORD_EMOJI_REGEX})'
+)
 
 __all__ = (
     'EMOJI_REGEX',
@@ -116,6 +135,37 @@ def to_nodes(text: str, /) -> List[List[Node]]:
     return [_parse_line(line) for line in text.splitlines()]
 
 
+def get_font_size(font: FontT, /) -> float:
+    """Returns the size of any type of font, including those which don't have a `size` attribute."""
+    if isinstance(font, ImageFont.TransposedFont):
+        return get_font_size(font.font)
+
+    if hasattr(font, 'size'):
+        return font.size
+
+    # Bitmap fonts. These don't have `getbbox` prior to Pillow 9.2
+    return font.getbbox('A')[3] if hasattr(font, 'getbbox') else font.getsize('A')[1]
+
+
+def is_rtl(line: List[Any], font: FontT, direction: Optional[str]) -> bool:
+    """Returns whether the items in the given line should be laid out from right to left.
+
+    Only the Raqm layout engine reorders text, the basic one always draws from left to right.
+    """
+    if direction is not None:
+        return direction == 'rtl'
+
+    if getattr(font, 'layout_engine', None) != ImageFont.Layout.RAQM:
+        return False
+
+    for char in ''.join(item for item in line if isinstance(item, str)):
+        bidirectional = unicodedata.bidirectional(char)
+        if bidirectional in ('L', 'R', 'AL'):
+            return bidirectional != 'L'
+
+    return False
+
+
 def getsize(
     text: str,
     font: FontT = None,
@@ -142,6 +192,7 @@ def getsize(
     if font is None:
         font = ImageFont.load_default()
 
+    font_size = get_font_size(font)
     x, y = 0, 0
     nodes = to_nodes(text)
 
@@ -151,15 +202,15 @@ def getsize(
             content = node.content
 
             if node.type is not NodeType.text:
-                width = int(emoji_scale_factor * font.size)
-            elif tuple(int(part) for part in PIL.__version__.split(".")) >= (9, 2, 0):
+                width = round(emoji_scale_factor * font_size)
+            elif hasattr(font, 'getlength'):
                 width = int(font.getlength(content))
-            else:
+            else:  # Bitmap and transposed fonts prior to Pillow 9.2
                 width, _ = font.getsize(content)
 
             this_x += width
 
-        y += spacing + font.size
+        y += spacing + font_size
 
         if this_x > x:
             x = this_x
